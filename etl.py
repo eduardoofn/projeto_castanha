@@ -112,22 +112,44 @@ TARIFAS_EUA = [
 # ---------------------------------------------------------------------------
 # Infra: conexão, HTTP e upsert
 # ---------------------------------------------------------------------------
-def _ler_config_secrets() -> dict | None:
-    """Lê [connections.supabase] do st.secrets (dentro do Streamlit) ou do arquivo local."""
+def _secrets_disponiveis() -> list[dict]:
+    """Fontes de configuração, em ordem: st.secrets (Streamlit/Cloud) e .streamlit/secrets.toml."""
+    fontes = []
     try:
         from streamlit.runtime import exists as _st_rodando
 
         if _st_rodando():
             import streamlit as st
 
-            if "connections" in st.secrets and "supabase" in st.secrets["connections"]:
-                return {k: v for k, v in st.secrets["connections"]["supabase"].items()}
+            try:
+                fontes.append(st.secrets.to_dict())
+            except Exception:
+                fontes.append({k: st.secrets[k] for k in st.secrets})
     except Exception:
         pass
     arq = BASE_DIR / ".streamlit" / "secrets.toml"
     if arq.exists():
-        cfg = tomllib.loads(arq.read_text(encoding="utf-8"))
-        return cfg.get("connections", {}).get("supabase")
+        try:
+            fontes.append(tomllib.loads(arq.read_text(encoding="utf-8")))
+        except Exception as e:
+            warnings.warn(f"secrets.toml inválido: {e}")
+    return fontes
+
+
+def _ler_config_secrets() -> dict | None:
+    """Aceita [connections.supabase] (padrão) e variações comuns, para evitar erro de digitação."""
+    for cfg in _secrets_disponiveis():
+        for k in ("DATABASE_URL", "database_url", "SUPABASE_DB_URL"):
+            if cfg.get(k):
+                return {"url": cfg[k]}
+        conns = cfg.get("connections") or cfg.get("connection") or {}
+        for nome in ("supabase", "postgresql", "postgres", "sql", "db"):
+            if isinstance(conns.get(nome), dict):
+                return dict(conns[nome])
+        for nome in ("supabase", "postgres", "postgresql", "database", "db"):
+            bloco = cfg.get(nome)
+            if isinstance(bloco, dict) and ("host" in bloco or "url" in bloco):
+                return dict(bloco)
     return None
 
 
@@ -143,16 +165,21 @@ def get_engine(url: str | None = None) -> Engine:
         if cfg.get("url"):
             url = cfg["url"]
         else:
+            faltando = [k for k in ("host", "password") if not cfg.get(k)] + \
+                ([] if (cfg.get("username") or cfg.get("user")) else ["username"])
+            if faltando:
+                raise RuntimeError(f"Faltam campos em [connections.supabase]: {', '.join(faltando)}")
             url = URL.create(
                 drivername=f"{cfg.get('dialect', 'postgresql')}+{cfg.get('driver', 'psycopg2')}",
-                username=cfg["username"],
-                password=cfg["password"],
-                host=cfg["host"],
+                username=cfg.get("username") or cfg.get("user"),
+                password=str(cfg["password"]),
+                host=str(cfg["host"]).strip(),
                 port=int(cfg.get("port", 5432)),
-                database=cfg.get("database", "postgres"),
+                database=cfg.get("database") or cfg.get("dbname") or "postgres",
                 query={k: str(v) for k, v in dict(cfg.get("query", {}) or {}).items()},
             )
-    return create_engine(url, pool_pre_ping=True)
+    return create_engine(url, pool_pre_ping=True, pool_recycle=1800, connect_args=(
+        {"connect_timeout": 15} if str(url).startswith("postgresql") else {}))
 
 
 def _sessao_http() -> requests.Session:
@@ -354,74 +381,292 @@ def coletar_comex(ano_ini: int, ano_fim: int, log: Log = print) -> pd.DataFrame:
               [["fob_usd", "kg_liquido"]].sum(min_count=1))
 
 
-def coletar_fao(ano_ini: int, ano_fim: int, log: Log = print) -> pd.DataFrame:
-    base = "https://fenixservices.fao.org/faostat/api/v1/en/data/{dom}"
-    consultas = [("QCL", "217"), ("TCL", "217,230"), ("PP", "217")]
-    anos = ",".join(str(a) for a in range(ano_ini, ano_fim + 1))
-    linhas = []
-    for dom, itens in consultas:
-        params = {
-            "item": itens, "year": anos, "area_cs": "ISO3", "item_cs": "FAO", "show_codes": "true",
-            "show_unit": "true", "show_flags": "false", "null_values": "false",
-            "output_type": "objects", "limit": "-1",
-        }
-        try:
-            r = HTTP.get(base.format(dom=dom), params=params, timeout=300)
+# ---------------------------------------------------------------------------
+# FAOSTAT — 3 caminhos, em ordem:
+#   1) API nova (faostatservices.fao.org, exige conta gratuita → token Bearer)
+#   2) API antiga (fenixservices.fao.org, sem login — instável/descontinuada)
+#   3) Download em lote (bulks-faostat.fao.org, sem login — arquivos grandes, mas confiável)
+# ---------------------------------------------------------------------------
+FAO_API_NOVA = "https://faostatservices.fao.org/api/v1"
+FAO_API_ANTIGA = "https://fenixservices.fao.org/faostat/api/v1"
+FAO_BULK = "https://bulks-faostat.fao.org/production/{arq}"
+FAO_CONSULTAS = {  # domínio → (itens, arquivo bulk)
+    "QCL": ("217", "Production_Crops_Livestock_E_All_Data_(Normalized).zip"),
+    "TCL": ("217,230", "Trade_CropsLivestock_E_All_Data_(Normalized).zip"),
+    "PP": ("217", "Prices_E_All_Data_(Normalized).zip"),
+}
+_FAO_TOKEN: dict = {}
+
+
+def _fao_credenciais() -> dict:
+    """[fao] no secrets (token OU username/password) ou variáveis FAOSTAT_*."""
+    cfg = {}
+    try:
+        from streamlit.runtime import exists as _st_rodando
+        if _st_rodando():
+            import streamlit as st
+            if "fao" in st.secrets:
+                cfg = dict(st.secrets["fao"])
+    except Exception:
+        pass
+    if not cfg:
+        arq = BASE_DIR / ".streamlit" / "secrets.toml"
+        if arq.exists():
+            cfg = dict(tomllib.loads(arq.read_text(encoding="utf-8")).get("fao", {}))
+    for k, env in (("token", "FAOSTAT_API_TOKEN"), ("username", "FAOSTAT_USERNAME"),
+                   ("password", "FAOSTAT_PASSWORD")):
+        cfg.setdefault(k, os.getenv(env))
+    return {k: v for k, v in cfg.items() if v}
+
+
+def _fao_token() -> str | None:
+    cred = _fao_credenciais()
+    if cred.get("username") and cred.get("password"):
+        if _FAO_TOKEN.get("expira", 0) > time.time() + 60:
+            return _FAO_TOKEN["token"]
+        r = HTTP.post(f"{FAO_API_NOVA}/auth/login", timeout=60,
+                      data={"username": cred["username"], "password": cred["password"]})
+        r.raise_for_status()
+        auth = r.json()["AuthenticationResult"]
+        _FAO_TOKEN.update(token=auth["AccessToken"], expira=time.time() + int(auth.get("ExpiresIn", 3600)))
+        return _FAO_TOKEN["token"]
+    return cred.get("token")  # token fixo expira em ~1h
+
+
+def _fao_linha(it: dict, dom: str, item_padrao: str) -> dict | None:
+    chave_area = next((k for k in it if "iso3" in k.lower()), None) or \
+        next((k for k in it if k.lower().startswith("area code") and "m49" not in k.lower()), None)
+    chave_item = next((k for k in it if k.lower().startswith("item code") and "cpc" not in k.lower()), None)
+    meses = it.get("Months")
+    if meses not in (None, "", "Annual value"):
+        return None
+    pais = it.get("Area")
+    iso = str(it.get(chave_area) or "").strip() if chave_area else ""
+    if pais == "World":
+        iso = "WLD"
+    if not re.fullmatch(r"[A-Z]{3}", iso or ""):
+        iso = "WLD" if pais == "World" else "AGG:" + _sem_acento(pais or "")[:15]
+    return {"dominio": dom, "iso3": iso[:20], "pais": pais,
+            "item_cod": str(it.get(chave_item) or item_padrao), "item": it.get("Item"),
+            "elemento": it.get("Element"), "unidade": it.get("Unit"),
+            "ano": int(it.get("Year")), "valor": _num(it.get("Value"))}
+
+
+def _fao_api(base: str, dom: str, itens: str, anos: str, token: str | None) -> list[dict]:
+    params = {"item": itens, "year": anos, "area_cs": "ISO3", "item_cs": "FAO", "show_codes": "true",
+              "show_unit": "true", "show_flags": "false", "null_values": "false",
+              "output_type": "objects", "limit": "-1"}
+    headers = {"Accept": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    r = HTTP.get(f"{base}/en/data/{dom}", params=params, headers=headers, timeout=300)
+    r.raise_for_status()
+    return r.json().get("data", [])
+
+
+def _m49_para_iso3() -> dict[str, str]:
+    try:
+        import pycountry
+        return {c.numeric: c.alpha_3 for c in pycountry.countries}
+    except ImportError:
+        return {}
+
+
+def _fao_bulk(dom: str, itens: str, ano_ini: int, ano_fim: int, log: Log) -> pd.DataFrame:
+    """Baixa o ZIP em streaming para um arquivo temporário e lê o CSV em blocos, filtrando só o caju."""
+    import tempfile
+    import zipfile
+
+    arq = FAO_CONSULTAS[dom][1]
+    codigos = {int(i) for i in itens.split(",")}
+    with tempfile.TemporaryDirectory() as tmp:
+        caminho = Path(tmp) / "fao.zip"
+        with HTTP.get(FAO_BULK.format(arq=arq), stream=True, timeout=900) as r:
             r.raise_for_status()
-            dados = r.json().get("data", [])
-        except Exception as e:  # FAOSTAT às vezes fica instável — segue com as demais
-            log(f"  FAO {dom}: falhou ({e}); tente novamente mais tarde")
+            total = 0
+            with open(caminho, "wb") as fh:
+                for bloco in r.iter_content(chunk_size=1 << 20):
+                    fh.write(bloco)
+                    total += len(bloco)
+        log(f"  FAO {dom}: bulk baixado ({total / 1e6:,.0f} MB), filtrando…")
+        with zipfile.ZipFile(caminho) as z:
+            nome_csv = next(n for n in z.namelist() if n.endswith(".csv") and "All_Data" in n)
+            partes = []
+            with z.open(nome_csv) as fh:
+                for ch in pd.read_csv(fh, chunksize=500_000, encoding="latin-1", dtype=str, low_memory=False):
+                    ch = ch[pd.to_numeric(ch["Item Code"], errors="coerce").isin(codigos)]
+                    ano = pd.to_numeric(ch["Year"], errors="coerce")
+                    partes.append(ch[(ano >= ano_ini) & (ano <= ano_fim)])
+    df = pd.concat(partes, ignore_index=True) if partes else pd.DataFrame()
+    if df.empty:
+        return df
+    m49 = _m49_para_iso3()
+    cod = df.get("Area Code (M49)", pd.Series(index=df.index, dtype=str)).astype(str).str.lstrip("'").str.zfill(3)
+    df["Area Code (ISO3)"] = cod.map(m49)
+    if "Months" in df.columns:
+        df = df[df["Months"].isin(["Annual value"]) | df["Months"].isna()]
+    linhas = [_fao_linha(r, dom, itens.split(",")[0]) for r in df.to_dict("records")]
+    return pd.DataFrame([x for x in linhas if x])
+
+
+def coletar_fao(ano_ini: int, ano_fim: int, log: Log = print) -> pd.DataFrame:
+    ano_fim = min(ano_fim, dt.date.today().year - 1)  # FAO publica com ~1 ano de defasagem
+    anos = ",".join(str(a) for a in range(ano_ini, ano_fim + 1))
+    try:
+        token = _fao_token()
+    except Exception as e:
+        token = None
+        log(f"  FAO: login na API nova falhou ({e}) — seguindo sem token")
+    frames, falhas = [], []
+    for dom, (itens, _) in FAO_CONSULTAS.items():
+        df = pd.DataFrame()
+        tentativas = ([("API nova", FAO_API_NOVA)] if token else []) + [("API antiga", FAO_API_ANTIGA)]
+        for rotulo, base in tentativas:
+            try:
+                dados = _fao_api(base, dom, itens, anos, token if base == FAO_API_NOVA else None)
+                df = pd.DataFrame([x for x in (_fao_linha(it, dom, itens.split(",")[0]) for it in dados) if x])
+                if not df.empty:
+                    log(f"  FAO {dom}: {len(df)} registros via {rotulo}")
+                    break
+            except Exception as e:
+                log(f"  FAO {dom}: {rotulo} indisponível ({str(e)[:90]})")
+        if df.empty:
+            try:
+                df = _fao_bulk(dom, itens, ano_ini, ano_fim, log)
+                log(f"  FAO {dom}: {len(df)} registros via download em lote")
+            except Exception as e:
+                falhas.append(f"{dom}: {e}")
+                log(f"  FAO {dom}: download em lote falhou ({str(e)[:120]})")
+        frames.append(df)
+        time.sleep(0.6)  # API nova: limite de 2 req/s
+    out = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+    if out.empty and falhas:
+        raise RuntimeError("FAOSTAT indisponível em todos os caminhos: " + " | ".join(falhas))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# CLIMA — rápido:
+#   • histórico: NASA POWER, endpoint MENSAL → 1 requisição leve por local, em paralelo
+#   • meses recentes que o POWER ainda não fechou: Open-Meteo, só o trecho que falta
+#   • Open-Meteo sem esperas longas: em 429 aguarda no máx. 60 s uma vez e segue
+# ---------------------------------------------------------------------------
+CLIMA_ESCOPO = os.getenv("CLIMA_ESCOPO", "todos")  # "brasil" = só polos brasileiros
+_HTTP_LEVE = requests.Session()
+_HTTP_LEVE.mount("https://", HTTPAdapter(max_retries=Retry(
+    total=3, backoff_factor=1, status_forcelist=(500, 502, 503, 504), allowed_methods=frozenset(["GET"]))))
+_HTTP_LEVE.headers["User-Agent"] = "caju-analytics/1.0"
+
+
+def _locais_clima() -> list[dict]:
+    return [l for l in LOCAIS if CLIMA_ESCOPO != "brasil" or l["pais_iso3"] == "BRA"]
+
+
+def _power_mensal(loc: dict, ano_ini: int, ano_fim: int) -> pd.DataFrame:
+    """NASA POWER (MERRA-2) mensal. Tenta ano_fim; se o ano ainda não fechou, recua um ano."""
+    url = "https://power.larc.nasa.gov/api/temporal/monthly/point"
+    for fim in (ano_fim, ano_fim - 1, ano_fim - 2):
+        if fim < ano_ini:
+            break
+        r = _HTTP_LEVE.get(url, timeout=120, params={
+            "parameters": "PRECTOTCORR,T2M,T2M_MAX", "community": "AG", "format": "JSON",
+            "latitude": loc["lat"], "longitude": loc["lon"], "start": ano_ini, "end": fim})
+        if r.status_code in (400, 422):  # fim fora do intervalo disponível
             continue
-        for it in dados:
-            chave_area = next((k for k in it if k.lower().startswith("area code")), None)
-            chave_item = next((k for k in it if k.lower().startswith("item code")), None)
-            pais = it.get("Area")
-            iso = str(it.get(chave_area) or "").strip() if chave_area else ""
-            if pais == "World":
-                iso = "WLD"
-            if not iso:
-                iso = "AGG:" + _sem_acento(pais or "")[:15]
-            if "Month" in str(it.get("Months", "Annual value")) and it.get("Months") not in (None, "Annual value"):
+        r.raise_for_status()
+        js = r.json()
+        par = js["properties"]["parameter"]
+        unid = {k: str(v.get("units", "")).lower() for k, v in js.get("parameters", {}).items()}
+        fill = js.get("header", {}).get("fill_value", -999)
+        linhas = []
+        for chave, prec in par["PRECTOTCORR"].items():
+            ano, mes = int(chave[:4]), int(chave[4:])
+            if mes == 13:  # média anual
                 continue
-            linhas.append({
-                "dominio": dom, "iso3": iso[:20], "pais": pais,
-                "item_cod": str(it.get(chave_item) or itens.split(",")[0]),
-                "item": it.get("Item"), "elemento": it.get("Element"), "unidade": it.get("Unit"),
-                "ano": int(it.get("Year")), "valor": _num(it.get("Value")),
-            })
-        log(f"  FAO {dom}: {len(dados)} registros")
-    return pd.DataFrame(linhas)
+            def v(nome):
+                x = par.get(nome, {}).get(chave)
+                return None if x is None or x == fill or x <= -998 else float(x)
+            p = v("PRECTOTCORR")
+            if p is not None and "day" in unid.get("PRECTOTCORR", "mm/day"):
+                p *= pd.Period(f"{ano}-{mes:02d}").days_in_month  # mm/dia → mm/mês
+            linhas.append({"ano": ano, "mes": mes, "precip_mm": p, "temp_media_c": v("T2M"),
+                           "temp_max_c": v("T2M_MAX"), "et0_mm": None, "dias": None})
+        return pd.DataFrame(linhas)
+    return pd.DataFrame()
 
 
-def coletar_clima(ano_ini: int, ano_fim: int, log: Log = print) -> pd.DataFrame:
-    ini = dt.date(max(ano_ini, 1950), 1, 1)
-    fim = min(dt.date(ano_fim, 12, 31), dt.date.today() - dt.timedelta(days=6))
-    frames = []
-    for loc in LOCAIS:
-        r = HTTP.get(
-            "https://archive-api.open-meteo.com/v1/archive",
-            params={
-                "latitude": loc["lat"], "longitude": loc["lon"],
-                "start_date": ini.isoformat(), "end_date": fim.isoformat(),
-                "daily": "precipitation_sum,temperature_2m_mean,temperature_2m_max,et0_fao_evapotranspiration",
-                "timezone": "UTC",
-            },
-            timeout=300,
-        )
+def _openmeteo_mensal(loc: dict, ini: dt.date, fim: dt.date, log: Log) -> pd.DataFrame:
+    if ini > fim:
+        return pd.DataFrame()
+    params = {"latitude": loc["lat"], "longitude": loc["lon"], "start_date": ini.isoformat(),
+              "end_date": fim.isoformat(), "timezone": "UTC",
+              "daily": "precipitation_sum,temperature_2m_mean,temperature_2m_max,et0_fao_evapotranspiration"}
+    for tentativa in range(2):
+        r = _HTTP_LEVE.get("https://archive-api.open-meteo.com/v1/archive", params=params, timeout=120)
+        if r.status_code == 429:
+            espera = min(int(r.headers.get("Retry-After", 30) or 30), 60)
+            if tentativa == 0:
+                log(f"    Open-Meteo pediu pausa; aguardando {espera}s…")
+                time.sleep(espera)
+                continue
+            log(f"    Open-Meteo: limite atingido, pulando {loc['local']} (roda de novo depois)")
+            return pd.DataFrame()
         r.raise_for_status()
         d = pd.DataFrame(r.json()["daily"])
         d["time"] = pd.to_datetime(d["time"])
-        m = (d.groupby([d["time"].dt.year.rename("ano"), d["time"].dt.month.rename("mes")])
-               .agg(precip_mm=("precipitation_sum", "sum"), et0_mm=("et0_fao_evapotranspiration", "sum"),
-                    temp_media_c=("temperature_2m_mean", "mean"), temp_max_c=("temperature_2m_max", "mean"),
-                    dias=("time", "count"))
-               .reset_index())
+        return (d.groupby([d["time"].dt.year.rename("ano"), d["time"].dt.month.rename("mes")])
+                  .agg(precip_mm=("precipitation_sum", "sum"), et0_mm=("et0_fao_evapotranspiration", "sum"),
+                       temp_media_c=("temperature_2m_mean", "mean"), temp_max_c=("temperature_2m_max", "mean"),
+                       dias=("time", "count")).reset_index())
+    return pd.DataFrame()
+
+
+def coletar_clima(ano_ini: int, ano_fim: int, log: Log = print) -> pd.DataFrame:
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    hoje = dt.date.today()
+    ano_fim = min(ano_fim, hoje.year)
+    locais = _locais_clima()
+
+    def um_local(loc):
+        try:
+            m = _power_mensal(loc, max(ano_ini, 1981), ano_fim)
+            fonte = "NASA POWER"
+        except Exception as e:
+            m, fonte = pd.DataFrame(), f"POWER falhou ({str(e)[:60]})"
+        return loc, m, fonte
+
+    frames = []
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        resultados = [f.result() for f in as_completed(pool.submit(um_local, l) for l in locais)]
+
+    for loc, m, fonte in resultados:
+        # o que o POWER não cobriu (meses recentes ou falha) vem da Open-Meteo, só o pedaço que falta
+        validos = m.dropna(subset=["precip_mm"]).sort_values(["ano", "mes"]) if not m.empty else m
+        if validos.empty:
+            ini_om = dt.date(max(ano_ini, 1950), 1, 1)
+        else:
+            u = validos.iloc[-1]
+            ini_om = (pd.Timestamp(int(u["ano"]), int(u["mes"]), 1) + pd.offsets.MonthBegin(1)).date()
+            m = validos
+        fim_om = hoje - dt.timedelta(days=6)
+        recente = _openmeteo_mensal(loc, ini_om, fim_om, log) if ini_om <= fim_om else pd.DataFrame()
+        if not recente.empty:
+            fonte += f" + Open-Meteo ({len(recente)} meses)"
+            time.sleep(1)
+        m = pd.concat([m, recente], ignore_index=True)
+        if m.empty:
+            log(f"  Clima: {loc['local']} sem dados")
+            continue
         for k in ("local", "pais_iso3", "uf", "lat", "lon"):
             m[k] = loc[k]
         frames.append(m)
-        log(f"  Clima: {loc['local']} ok")
-        time.sleep(1)
-    return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+        log(f"  Clima: {loc['local']} ok · {fonte}")
+    df = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+    if not df.empty:  # mês corrente incompleto fica de fora
+        df = df[~((df["ano"] == hoje.year) & (df["mes"] >= hoje.month))]
+        df = df[df["ano"] >= ano_ini]
+    return df
 
 
 def coletar_bcb(ano_ini: int, ano_fim: int, log: Log = print) -> pd.DataFrame:
@@ -479,17 +724,36 @@ def _registrar_log(engine: Engine, fonte, linhas, status, msg, dur):
         warnings.warn(f"Não consegui gravar o log: {e}")
 
 
+INCREMENTAIS = {"comex", "clima", "bcb", "pam", "fao"}  # recarregam só os últimos anos
+
+
+def _ultimo_ano(engine: Engine, tabela: str) -> int | None:
+    col = "EXTRACT(YEAR FROM data)" if tabela == "indicadores_bcb" else "ano"
+    try:
+        with engine.connect() as con:
+            v = con.execute(text(f"SELECT MAX({col}) FROM {tabela}")).scalar()
+        return int(v) if v is not None else None
+    except Exception:
+        return None
+
+
 def executar(fontes: list[str] | None = None, ano_ini: int = 2005, ano_fim: int | None = None,
-             engine: Engine | None = None, log: Log = print) -> dict:
+             engine: Engine | None = None, log: Log = print, completo: bool = False) -> dict:
+    """completo=False → incremental: se a tabela já tem dados, busca só a partir de (último ano − 1)."""
     engine = engine or get_engine()
     ano_fim = ano_fim or dt.date.today().year
     resultado = {}
     for nome in fontes or list(FONTES):
         coletor, tabela, pk = FONTES[nome]
         t0 = time.time()
-        log(f"▶ {nome} → {tabela}")
+        ini = ano_ini
+        if not completo and nome in INCREMENTAIS:
+            ult = _ultimo_ano(engine, tabela)
+            if ult:
+                ini = max(ano_ini, ult - 1)
+        log(f"▶ {nome} → {tabela} ({ini}–{ano_fim}{'' if ini == ano_ini else ', incremental'})")
         try:
-            df = coletor(ano_ini, ano_fim, log)
+            df = coletor(ini, ano_fim, log)
             n = upsert(engine, tabela, df, pk)
             status, msg = "ok", f"{n} linhas gravadas"
         except Exception as e:
@@ -508,10 +772,15 @@ if __name__ == "__main__":
     ap.add_argument("--ano-fim", type=int, default=None)
     ap.add_argument("--criar-schema", action="store_true", help="cria as tabelas antes da carga")
     ap.add_argument("--so-schema", action="store_true", help="só cria as tabelas e sai")
+    ap.add_argument("--completo", action="store_true", help="ignora o incremental e recarrega tudo")
+    ap.add_argument("--clima", choices=["todos", "brasil"], default=None,
+                    help="'brasil' = só os 5 polos brasileiros (mais rápido)")
     a = ap.parse_args()
+    if a.clima:
+        CLIMA_ESCOPO = a.clima
     eng = get_engine()
     if a.criar_schema or a.so_schema:
         criar_schema(eng)
         print("Schema criado/atualizado.")
     if not a.so_schema:
-        executar(a.fontes, a.ano_ini, a.ano_fim, eng)
+        executar(a.fontes, a.ano_ini, a.ano_fim, eng, completo=a.completo)

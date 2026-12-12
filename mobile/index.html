@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Caju Analytics</title>
+  <meta name="description" content="Castanha de caju: produção, exportações, clima e tarifaço">
+  <meta name="theme-color" content="#143F2F">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icons/icon-192.png">
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Caju">
+  <link rel="stylesheet" href="styles.css">
+  <script src="vendor/chart.umd.min.js" defer></script>
+  <script src="config.js" defer></script>
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <header class="topo">
+    <div class="marca"><img src="icons/icon-192.png" alt=""><div><b>Caju Analytics</b><small id="ate">carregando…</small></div></div>
+    <div class="acoes">
+      <button id="btnInstalar" class="pill" hidden>Instalar</button>
+      <button id="btnAtualizar" class="icone" aria-label="Atualizar dados">⟳</button>
+    </div>
+  </header>
+
+  <div id="aviso" class="aviso" hidden></div>
+
+  <main id="conteudo">
+    <section class="tela ativa" id="t-inicio"></section>
+    <section class="tela" id="t-brasil"></section>
+    <section class="tela" id="t-mundo"></section>
+    <section class="tela" id="t-tarifa"></section>
+    <section class="tela" id="t-clima"></section>
+  </main>
+
+  <nav class="abas">
+    <button data-tela="inicio" class="ativa"><span>🏠</span>Início</button>
+    <button data-tela="brasil"><span>🗺️</span>Brasil</button>
+    <button data-tela="mundo"><span>🌍</span>Mundo</button>
+    <button data-tela="tarifa"><span>🇺🇸</span>Tarifaço</button>
+    <button data-tela="clima"><span>🌦️</span>Clima</button>
+  </nav>
+
+  <div id="dicaIos" class="dica" hidden>
+    Para instalar no iPhone: toque em <b>Compartilhar</b> <span>⎋</span> e depois em <b>Adicionar à Tela de Início</b>.
+    <button onclick="this.parentElement.hidden=true">ok</button>
+  </div>
+</body>
+</html>

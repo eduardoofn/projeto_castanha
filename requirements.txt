@@ -8,4 +8,5 @@ SQLAlchemy>=2.0
 psycopg2-binary>=2.9
 requests>=2.31
 certifi
+pycountry>=23.12
 tomli; python_version < "3.11"
